@@ -106,205 +106,18 @@ h1 { font: 400 1px/1 Shrikhand, serif; color: transparent; width: 92%; max-width
 <script>
 (async () => {
 'use strict';
-const $ = id => document.getElementById(id), root = document.documentElement;
-const cv = $('cloth'), nc = $('needle'), n2 = nc.getContext('2d');
-const gl = cv.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
-if (!gl) { root.classList.add('flat'); return; }
-const calmQ = matchMedia('(prefers-reduced-motion: reduce)');
-let calm = calmQ.matches; calmQ.addEventListener('change', e => calm = e.matches);
+const source = document.currentScript.textContent;
+const LITE = Math.min(innerWidth, innerHeight) < 600;
+/*KIT*/
 const TAU = Math.PI * 2, { sin, cos, abs, min, max, hypot, atan2, random, floor, sqrt, PI } = Math;
 const clamp = (x, a, b) => min(b, max(a, x)), mix = (a, b, t) => a + (b - a) * t, rnd = (a, b) => a + random() * (b - a);
 const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
-const shade = (c, k) => c.map(v => clamp(k > 0 ? mix(v, 1, k) : v * (1 + k), 0, 1));
-
-/* ---------- GPU programs ---------- */
-const COMMON = `#version 300 es
-precision highp float;
-uniform vec2 uRes; uniform float uT, uNight, uPx; uniform vec3 uLight; uniform sampler2D uWave;
-// slow folds of the cloth: analytic slope
-vec2 folds(vec2 p){
-  float t=uT*.22; vec2 g=vec2(0.);
-  vec2 k=vec2(.0042,.0023); g+=k*cos(dot(p,k)+t)*9.;
-  k=vec2(-.0031,.0051); g+=k*cos(dot(p,k)-t*1.3+1.7)*7.;
-  k=vec2(.0088,-.0047); g+=k*cos(dot(p,k)+t*.8+4.)*2.6;
-  return g;
-}
-vec3 warm(float k){ return pow(vec3(max(k,0.)),vec3(.70,.98,1.22)); }   // shade falls into orange, never into grey
-vec2 waveSlope(vec2 p){
-  vec2 uv=p/uRes, e=1./vec2(textureSize(uWave,0));
-  return vec2(textureLod(uWave,uv+vec2(e.x,0),0.).r-textureLod(uWave,uv-vec2(e.x,0),0.).r,
-              textureLod(uWave,uv+vec2(0,e.y),0.).r-textureLod(uWave,uv-vec2(0,e.y),0.).r);
-}
-vec3 lamp(vec2 p){           // rgb intensity of the light at p
-  float d=length(p-uLight.xy);
-  float k=1.05-.13*smoothstep(200.,1500.,d);
-  float r=max(320.,min(uRes.x,uRes.y)*.62), glow=exp(-d*d/(r*r));
-  return mix(vec3(k),vec3(1.0,.95,.90)*(.93+.20*glow)+vec3(.05,.03,-.03)*glow,uNight);
-}
-`;
-const VS_FULL = `#version 300 es
-void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.-1.,0,1); }`;
-const FS_CLOTH = COMMON + `
-out vec4 o;
-float h1(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
-float vn(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y); }
-void main(){
-  vec2 p=vec2(gl_FragCoord.x,uRes.y*uPx-gl_FragCoord.y)/uPx;
-  vec2 ws=waveSlope(p), q=p-ws*26.;
-  // linen: warp over weft, with slubs
-  float P=5.; vec2 c=q/P; vec2 id=floor(c), f=fract(c)-.5;
-  float over=mod(id.x+id.y,2.);
-  float warp=sqrt(max(0.,1.-4.*f.x*f.x))*(over>.5?1.:.45), weft=sqrt(max(0.,1.-4.*f.y*f.y))*(over>.5?.45:1.);
-  float top=step(weft,warp), h=max(warp,weft);
-  vec2 n=top>.5?vec2(f.x*1.5,0.):vec2(0.,f.y*1.5);
-  float slub=top>.5?vn(vec2(id.x*7.1,q.y*.035)):vn(vec2(q.x*.035,id.y*5.3+40.));
-  vec3 L=normalize(vec3(uLight.xy-p,uLight.z));
-  vec3 N=normalize(vec3(n*.42-folds(p)*3.2-ws*3.4,1.));
-  float dif=max(dot(N,L),0.), flatd=L.z;
-  vec3 base=mix(vec3(.985,.850,.200),mix(vec3(.965,.285,.500),vec3(1.0,.585,.175),smoothstep(-.05,1.05,q.y/uRes.y+.10*sin(q.x*.004+1.)+.05*sin(q.x*.011))),uNight);
-  float k=(.94+.12*slub)*mix(.88,1.03,h)*(.72+.42*(dif/max(flatd,.35))*.78);
-  vec3 col=base*warm(k)*lamp(p);
-  col+=(h1(p*uPx)-.5)*.012;
-  o=vec4(col,1.);
-}`;
-const VS_STITCH = COMMON + `
-layout(location=0) in vec2 aQ; layout(location=1) in vec4 aP; layout(location=2) in vec4 aC; layout(location=3) in vec2 aT;
-out vec2 vL; flat out float vLen, vW, vSeed, vG; flat out vec3 vC; flat out vec2 vD; out vec2 vPos;
-void main(){
-  float g=clamp((uT-aT.x)/.42,0.,1.); g=1.-pow(1.-g,3.); vG=g;
-  vec2 d=aP.zw-aP.xy; float L=length(d); d/=max(L,1e-4); vec2 n=vec2(-d.y,d.x);
-  float w=aC.a, pad=w*1.1+1., len=L*g;
-  vec2 l=vec2(mix(-pad,len+pad,aQ.x),aQ.y*(w*.5+pad));
-  vec2 pos=aP.xy+d*l.x+n*l.y;
-  pos+=waveSlope(aP.xy)*26.;
-  vL=l; vLen=len; vW=w; vSeed=aT.y; vC=aC.rgb; vD=d; vPos=pos;
-  gl_Position=g<=0.?vec4(2,2,2,1):vec4(pos/uRes*vec2(2,-2)+vec2(-1,1),0,1);
-}`;
-const VS_HOOP = COMMON + `
-layout(location=0) in vec2 aQ; layout(location=1) in vec4 aP; layout(location=2) in vec4 aC; layout(location=3) in float aM;
-layout(location=4) in vec4 bP; layout(location=5) in vec4 bC; layout(location=6) in float bM; layout(location=7) in vec2 aT;
-uniform vec3 uHoop; uniform float uMorph, uCalm; uniform float uPluck[6];
-out vec2 vL; flat out float vLen, vW, vSeed, vG; flat out vec3 vC; flat out vec2 vD; out vec2 vPos;
-void act(inout vec4 p, inout float w, float m){
-  float k=floor(m+1e-4), f=m-k, t=uT*(1.-uCalm);
-  if(k==1.){ float s=sin(t*1.1+p.x*2.)*.045*f*f; p.xz+=s; }
-  else if(k==2.){ float u=fract(t*.085+f); vec2 o=vec2(sin(t*1.7+f*40.)*.022,.62-u*1.45); p+=o.xyxy; w*=smoothstep(.87,.80,length(p.xy))*smoothstep(0.,.08,u); }
-  else if(k==3.){ float a=f*6.35+t*1.5, r=p.x; vec2 c=vec2(0.,.42), e=vec2(.633,.173)*r; p=vec4(c+e*vec2(cos(a),sin(a)),c+e*vec2(cos(a+.1),sin(a+.1))); w*=max(step(.42,abs(p.x)),step(.1,sin(a))); }
-  else if(k>=4.&&k<10.){ float a=uPluck[int(k)-4]; vec2 q=normalize(vec2(.783,.622)); p.xy+=q*sin(f*3.14159)*sin(t*(34.+k*3.))*a; p.zw+=q*sin(min(1.,f+.05)*3.14159)*sin(t*(34.+k*3.))*a; }
-  else if(k==10.){ p.yw+=sin(t*1.3+p.xz*1.6)*.032*f; }
-}
-void main(){
-  vec4 A=aP, B=bP; float wa=aC.a, wb=bC.a; act(A,wa,aM); act(B,wb,bM);
-  vec2 mb=(B.xy+B.zw)*.5, ma=(A.xy+A.zw)*.5;
-  float m=clamp((uMorph-length(mb)*.75-aT.y*.45)/1.35,0.,1.); m=m*m*(3.-2.*m);
-  float up=sin(m*3.14159);
-  vec2 da=A.zw-A.xy, db=B.zw-B.xy; float la=length(da), lb=length(db);
-  float ta=atan(da.y,da.x+1e-6), tb=atan(db.y,db.x+1e-6), tw=mod(tb-ta+1.5708,3.14159)-1.5708;
-  float th=ta+tw*m+up*(aT.y-.5)*2.2, l=mix(la,lb,m)*(1.-.35*up);
-  vec2 c=mix(ma,mb,m); float sw=up*(.35+aT.y*.8), cs=cos(sw), sn=sin(sw); c=mat2(cs,sn,-sn,cs)*c*(1.+up*.16*aT.y);
-  float g=clamp((uT-aT.x)/.42,0.,1.); g=1.-pow(1.-g,3.);
-  float w=mix(wa,wb,m); vec2 d=vec2(cos(th),sin(th)), n=vec2(-d.y,d.x);
-  float W=max(1.1*step(.002,w),w*uHoop.z)*(1.+up*.35), L=l*uHoop.z;
-  vec2 o=uHoop.xy+(c-d*l*.5)*uHoop.z;
-  float pad=W*1.1+1.+up*W*2., len=L*g;
-  vec2 q=vec2(mix(-pad,len+pad,aQ.x),aQ.y*(W*.5+pad)), pos=o+d*q.x+n*q.y+waveSlope(o)*26.;
-  vG=g-up*1.3; vL=q; vLen=len; vW=W; vSeed=aT.y; vC=mix(aC.rgb,bC.rgb,m); vD=d; vPos=pos;
-  gl_Position=(g<=0.||w<.002)?vec4(2,2,2,1):vec4(pos/uRes*vec2(2,-2)+vec2(-1,1),0,1);
-}`;
-const FS_STITCH = COMMON + `
-in vec2 vL; flat in float vLen, vW, vSeed, vG; flat in vec3 vC; flat in vec2 vD; in vec2 vPos; out vec4 o;
-void main(){
-  float hw=vW*.5, x=clamp(vL.x,hw*.7,max(hw*.7,vLen-hw*.7));
-  float dist=length(vec2(vL.x-x,vL.y))-hw, aa=.75/uPx;
-  float cov=clamp(.5-dist/(2.*aa),0.,1.);
-  vec3 Lv=normalize(vec3(uLight.xy-vPos,uLight.z));
-  vec2 n2=vec2(-vD.y,vD.x);
-  // contact shadow, thrown away from the lamp; new threads float a little higher
-  vec2 sh=-vec2(dot(Lv.xy,vD),dot(Lv.xy,n2))*vW*(.55+(1.-vG)*2.);
-  vec2 s=vL-sh; float sd=length(vec2(s.x-clamp(s.x,0.,vLen),s.y))-hw;
-  float soft=vW*.42+.35, shadow=.23*exp(-pow(max(sd,0.)/soft,2.));
-  float u=clamp(vL.x/max(vLen,.01),0.,1.), a=clamp(vL.y/hw,-1.,1.);
-  float bend=min(1.,3.2*vW/max(vLen,1.));
-  vec3 T=normalize(vec3(vD,cos(u*3.14159)*bend));
-  float detail=smoothstep(1.6,4.5,vW*uPx);
-  float tw=sin((vL.x/vW*1.15+a*.55+vSeed)*6.28318);
-  float na=clamp(a+tw*.16*detail,-1.,1.);
-  vec2 tilt=folds(vPos)*2.4+waveSlope(vPos)*3.;
-  vec3 N=normalize(vec3(n2*na-tilt,sqrt(max(.05,1.-na*na))+.25)); N=normalize(N-T*dot(N,T)*.8);
-  vec3 H=normalize(Lv+vec3(0,0,1));
-  float dif=max(dot(N,Lv),0.), th=dot(T,H), silk=pow(max(0.,1.-th*th),mix(22.,34.,uNight));
-  float sp=silk*pow(max(dot(N,H),0.),5.);
-  float fibre=.93+.07*sin((vSeed*9.+vL.x*.35))+tw*.085*detail;
-  float hole=mix(.76,1.,smoothstep(0.,.9,min(vL.x,vLen-vL.x)/vW+.25));
-  float kind=floor(vSeed/10.); vec3 tc=vC;
-  if(kind==1.) tc=mix(vC,vec3(1.10,1.05,.90)*(.94+.10*fract(vSeed*7.)),uNight);          // wordmark turns to cream
-  if(kind==2.) tc=mix(vC,vec3(1.,.80,.20)*(.92+.10*fract(vSeed*7.)),uNight);           // border turns to gold
-  if(kind==3.) tc=mix(vC,vec3(.80,.10,.38),uNight);
-  vec3 c=tc*warm((.76+.52*dif)*fibre*hole*(.88+.12*sqrt(max(0.,1.-a*a))));
-  c+=mix(tc,vec3(1.,.97,.88),.45)*sp*.36;
-  c*=lamp(vPos);
-  float al=cov+(1.-cov)*shadow;
-  o=vec4(c*cov+vec3(.46,.13,.03)*(1.-cov)*shadow,al);
-}`;
-const FS_WAVE = `#version 300 es
-precision highp float; uniform sampler2D uPrev; uniform vec4 uHit; uniform vec2 uAsp; out vec4 o;
-void main(){ ivec2 p=ivec2(gl_FragCoord.xy), s=textureSize(uPrev,0)-1;
-  vec4 c=texelFetch(uPrev,p,0);
-  float n=texelFetch(uPrev,clamp(p+ivec2(1,0),ivec2(0),s),0).r+texelFetch(uPrev,clamp(p-ivec2(1,0),ivec2(0),s),0).r
-         +texelFetch(uPrev,clamp(p+ivec2(0,1),ivec2(0),s),0).r+texelFetch(uPrev,clamp(p-ivec2(0,1),ivec2(0),s),0).r;
-  float v=(c.g+(n*.25-c.r)*.85)*.972, h=(c.r+v)*.994;
-  vec2 d=(gl_FragCoord.xy/vec2(s+1)-uHit.xy)*uAsp; h+=uHit.z*exp(-dot(d,d)/(uHit.w*uHit.w));
-  o=vec4(clamp(h,-1.5,1.5),v,0,1); }`;
-function prog(vs, fs) {
-  const p = gl.createProgram();
-  for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
-    const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o);
-    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o));
-    gl.attachShader(p, o);
-  }
-  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
-  const u = {}; for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) { const n = gl.getActiveUniform(p, i).name; u[n] = gl.getUniformLocation(p, n); }
-  return { p, u };
-}
-let pCloth, pStitch, pWave, pHoop;
-try { pCloth = prog(VS_FULL, FS_CLOTH); pStitch = prog(VS_STITCH, FS_STITCH); pWave = prog(VS_FULL, FS_WAVE); pHoop = prog(VS_HOOP, FS_STITCH); }
-catch (e) { console.error(e); root.classList.add('flat'); return; }
-
-/* ---------- thread buffers: x0 y0 x1 y1 | r g b width | birth seed ---------- */
-const F = 10, quad = gl.createBuffer();
-gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, -1, 1, -1, 0, 1, 1, 1]), gl.STATIC_DRAW);
-class Threads {
-  constructor(cap) {
-    this.d = new Float32Array(cap * F); this.cap = cap; this.n = 0; this.up = 0;
-    this.vao = gl.createVertexArray(); this.b = gl.createBuffer();
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.b); gl.bufferData(gl.ARRAY_BUFFER, this.d.byteLength, gl.DYNAMIC_DRAW);
-    [[1, 4, 0], [2, 4, 16], [3, 2, 32]].forEach(([l, s, o]) => { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, gl.FLOAT, false, F * 4, o); gl.vertexAttribDivisor(l, 1); });
-    gl.bindVertexArray(null);
-  }
-  add(x0, y0, x1, y1, c, w, birth, kind = 0) {
-    if (this.n >= this.cap) return;
-    this.d.set([x0, y0, x1, y1, c[0], c[1], c[2], w, birth, random() + kind * 10], this.n++ * F);
-  }
-  draw() {
-    if (this.up !== this.n) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.b);
-      if (this.n > this.up) gl.bufferSubData(gl.ARRAY_BUFFER, this.up * F * 4, this.d, this.up * F, (this.n - this.up) * F);
-      this.up = this.n;
-    }
-    if (this.n) { gl.bindVertexArray(this.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.n); }
-  }
-}
-const art = new Threads(46000), garden = new Threads(60000);
-
-/* ---------- reading the painting ---------- */
-await Promise.all([document.fonts.load('400 100px Shrikhand', 'craft therapy'), $('tulip').decode()]);
+const START = .25, PACE = .6, READY = 5.3, HOLD = 5.5;   // seconds: opening, first change possible, time per picture
 const S = 300, FULL = 836;
-const HN = 27000, G = 9;
+const HN = LITE ? 9500 : 18000, G = 9, K = LITE ? 1.35 : 1;   // phones: fewer, slightly thicker threads
 const at = (x, y) => (clamp(y | 0, 0, S - 1) * S + clamp(x | 0, 0, S - 1)) * 4;
-function pixels(draw) { const c = document.createElement('canvas'); c.width = c.height = S; const g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high'; draw(g); return g.getImageData(0, 0, S, S).data; }
-const breath = () => new Promise(r => setTimeout(r, 24));
+const sheet = n => { if (typeof document === 'undefined') return new OffscreenCanvas(n, n); const c = document.createElement('canvas'); c.width = c.height = n; return c; };
+function pixels(draw) { const c = sheet(S); const g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high'; draw(g); return g.getImageData(0, 0, S, S).data; }
 function blur(a, r) {                       // three box passes, close to a gaussian
   let s = a, t = new Float32Array(a.length);
   for (let k = 0; k < 3; k++) for (const [st, ln] of [[1, S], [S, 1]]) {
@@ -419,7 +232,7 @@ const SCENES = [
 ];
 // a small motif, enlarged and given light from the upper left
 function big(g, name, ox, oy, k) {
-  const c = document.createElement('canvas'); c.width = c.height = 600; const q = c.getContext('2d');
+  const c = sheet(600), q = c.getContext('2d');
   for (const [d, col, , sw] of MOTIFS[name]) {
     q.globalCompositeOperation = 'source-over'; q.setTransform(1, 0, 0, 1, 0, 0); q.clearRect(0, 0, 600, 600); q.setTransform(k, 0, 0, k, ox, oy);
     if (sw) line(q, d, col, sw); else fill(q, d, col);
@@ -428,13 +241,23 @@ function big(g, name, ox, oy, k) {
   }
 }
 
-const hoopS = [], wordS = [];
-async function embroider(sc, first) {                          // painting in, a few thousand stitches out
-  const R = .885, sets = [[], [], []], tu = !sc.fg;
+const dot = (x, y, r) => `M${x - r} ${y}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0Z`;
+const wine = '#5A1420', cream = '#FFFDF2', skin = '#BF6C42', teal = '#1FA39A', gold = '#F2A51E', clay = '#D0703C';
+const MOTIFS = {
+  yoga: [['M10 95H90', teal, 1.5, 6], [dot(50, 7, 6), wine, .4], ['M37 22a13 13 0 0 1 26 0V31H37Z', wine, .2], ['M50 28V40', skin, 0, 8], [dot(50, 23, 9.5), skin, 0], ['M39 21C41 9 59 9 61 21C55 15 45 15 39 21Z', wine, 1.2], ['M39 43L24 62L16 77', skin, .6, 6.5], ['M61 43L76 62L84 77', skin, 2.5, 6.5], ['M37 38C44 42 56 42 63 38L60 76H40Z', '#EF6C1A', .15], ['M56 79L86 83L52 90', '#B80F58', 1.4, 9], ['M44 79L14 83L48 90', '#E0287C', 1.7, 9], [dot(55, 90, 4.4), skin, .5], [dot(16, 78, 4.2), skin, 0], [dot(84, 78, 4.2), skin, 0]],
+  fish: [['M69 49L93 31C87 46 87 56 93 71Z', '#D3176B', .1], ['M42 36C50 14 66 20 68 42Z', teal, 1.2], ['M44 68C50 84 60 82 62 64Z', teal, 1.9], ['M16 52C27 28 58 26 75 49C59 75 30 76 16 52Z', '#EF6C1A', 1.35], ['M37 35C33 46 33 57 37 69L46 70C42 57 42 46 46 33Z', cream, .1], ['M57 36C54 46 54 56 57 66L63 62C61 55 61 46 63 40Z', cream, .1], [dot(27, 48, 3.6), wine, 0], [dot(12, 33, 4), '#2F55B5', .6], [dot(20, 18, 5), teal, .6], [dot(10, 6, 3.2), '#2F55B5', .6]],
+  guitar: [['M66 34L89 11', '#8E4A20', .8, 6.5], ['M84 9L95 1L99 9L91 17Z', gold, .4], ['M27 92C12 90 4 78 11 68C16 62 21 64 24 58C26 50 25 44 32 42C38 41 39 48 42 50L52 41C50 38 44 36 47 30C52 25 60 31 62 38L63 42C69 46 74 52 69 57C63 60 60 55 57 60C53 66 54 72 47 77C42 81 41 89 27 92Z', '#C4231B', 2.2], ['M42 50L68 32', '#8E4A20', .8, 6.5], ['M36 55L46 65', cream, 2.3, 4.5], ['M28 64L37 74', cream, 2.3, 4.5], ['M19 73L27 81', gold, 2.3, 4]],
+  unicorn: [['M54 24C78 26 88 44 79 62C75 48 66 40 56 38Z', '#D3176B', .5], ['M64 42C84 50 90 68 80 82C78 68 72 60 64 58Z', '#EF6C1A', .7], ['M68 62C86 70 90 86 82 97L69 97Z', teal, .9], ['M30 97C32 79 34 71 28 67C19 69 11 65 10 57C12 49 24 42 32 32C39 23 53 22 61 33C71 46 70 72 73 97Z', cream, .35], ['M46 27L53 9L59 30Z', '#F3A0BE', .3], ['M34 29L22 0L44 23Z', gold, .15], ['M46 21C40 30 38 37 28 40C33 29 38 23 46 21Z', '#D3176B', .9], [dot(29, 59, 4.6), '#F3A0BE', 0], ['M25 48q5 4.5 10 0', wine, 1.5, 2.6], [dot(15, 58, 1.7), wine, 0]],
+  bear: [[dot(25, 24, 13), '#D3176B', .4], [dot(75, 24, 13), gold, 2.7], [dot(25, 25, 6), '#F3A0BE', 0], [dot(75, 25, 6), cream, 0], ['M50 17A35 35 0 0 0 50 87Z', '#EF6C1A', .35], ['M50 17A35 35 0 0 1 50 87Z', teal, 2.8], ['M50 19V86', cream, .1, 2.6], [dot(50, 64, 14), cream, 0], ['M43 57H57L50 66Z', wine, 0], ['M50 65V70M43 71q7 6 14 0', wine, 1.2, 2.4], [dot(35, 47, 4), wine, 0], [dot(65, 47, 4), wine, 0], [dot(27, 61, 4.5), '#F3A0BE', 0], [dot(73, 61, 4.5), '#F3A0BE', 0]],
+  pot: [['M8 86a42 9 0 1 0 84 0a42 9 0 1 0 -84 0Z', '#2F55B5', 0], ['M33 84C14 66 22 46 38 40L35 28H65L62 40C78 46 86 66 67 84Z', clay, .06], ['M33 27H67', '#A94F25', 1.4, 6], ['M23 57l9 8l9-8l9 8l9-8l9 8l8-7', cream, 1.5, 4], ['M27 73H73', gold, 1.4, 4], ['M50 26C49 17 50 12 50 6', '#3B8F3C', .2, 3.4], ['M50 16C40 16 36 9 35 3C44 3 50 8 50 16Z', '#3B8F3C', .8], ['M50 12C60 12 64 6 65 0C56 0 50 5 50 12Z', '#58A942', 2.3]],
+  bag: [['M22 44C24 -4 76 -4 78 44', '#B80F58', .5, 5.5], ['M14 40H86L90 92H10Z', '#E0287C', .12], ['M13 57H87', cream, 1.5, 4.5], ['M76 57V66', gold, 0, 4], ['M28 82C18 76 24 64 34 68C42 72 38 82 32 78', '#FFC2DA', .8, 3.6], ['M56 84C46 78 52 66 62 70C70 74 66 84 60 80', cream, .8, 3.6], [dot(44, 74, 2.8), gold, 0], [dot(75, 80, 3.2), '#EF6C1A', 0], [dot(30, 49, 2.6), cream, 0], [dot(52, 48, 2.6), gold, 0], [dot(70, 49, 2.6), cream, 0]]
+};
+function stitches(index, tulip) {                          // painting in, a few thousand stitches out
+  const sc = SCENES[index], R = .885, sets = [[], [], []], tu = !sc.fg;
   const paint = (g, f) => { g.scale(S / 600, S / 600); f(g); };
   const mask = tu ? null : pixels(g => paint(g, sc.fg));
-  const px = pixels(g => { if (tu) return g.drawImage($('tulip'), 0, 0, S, S); g.save(); paint(g, sc.bg); g.restore(); paint(g, sc.fg); });
-  if (!first) await breath(); const flow = flowOf(px, !tu); if (!first) await breath();
+  const px = tu ? tulip : pixels(g => { g.save(); paint(g, sc.bg); g.restore(); paint(g, sc.fg); });
+  const flow = flowOf(px, !tu);
   const lay = (step, len, w, fine) => {
     for (let y = -R; y < R; y += step) for (let x = -R; x < R; x += step) {
       const X = x + rnd(-.6, .6) * step, Y = y + rnd(-.6, .6) * step; if (hypot(X, Y) > R) continue;
@@ -451,32 +274,240 @@ async function embroider(sc, first) {                          // painting in, a
       sets[k + (!tu && fine ? 1 : 0)].push([X + cos(a) * ends[1], Y + sin(a) * ends[1], X + cos(a) * ends[0], Y + sin(a) * ends[0], cc, w * rnd(.85, 1.12), sc.move ? sc.move(X, Y, fg) : 0, t + rnd(0, .5) + (fine ? .5 : 0)]);
     }
   };
-  lay(.0165, .105, .0125, false); if (!first) await breath(); lay(.0145, .062, .0088, true);
+  lay(.0165 * K, .105 * sqrt(K), .0125 * K, false); lay(.0145 * K, .062 * sqrt(K), .0088 * K, true);
   const list = []; for (const s of sets) { if (tu) s.sort((a, b) => b[5] - a[5]); list.push(...s); }
   if (sc.more) list.push(...sc.more());
-  const n = min(HN, list.length), d = new Float32Array(HN * G), births = first && new Float32Array(HN * 2);
+  const n = min(HN, list.length), d = new Float32Array(HN * G), births = tu && new Float32Array(HN * 2);
   for (let i = 0; i < HN; i++) {                               // spare threads wait, invisible, under a visible one
     const s = list[i < n ? i : floor(random() * n)]; d.set([s[0], s[1], s[2], s[3], s[4][0], s[4][1], s[4][2], i < n ? s[5] : 0, i < n ? s[6] : 0], i * G);
     if (births) { births[i * 2] = i < n ? START + s[7] * PACE : -9; births[i * 2 + 1] = random(); }
   }
-  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
-  sc.b = b; sc.n = n; return births;
+  return { d, n, births };
 }
-const START = .25, PACE = .6, READY = 5.3, HOLD = 5.5;   // seconds: opening, first change possible, time per picture
+/*END*/
+const $ = id => document.getElementById(id), root = document.documentElement;
+const cv = $('cloth'), nc = $('needle'), n2 = nc.getContext('2d');
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+if (!gl) { root.classList.add('flat'); return; }
+const calmQ = matchMedia('(prefers-reduced-motion: reduce)');
+let calm = calmQ.matches; calmQ.addEventListener('change', e => calm = e.matches);
+const shade = (c, k) => c.map(v => clamp(k > 0 ? mix(v, 1, k) : v * (1 + k), 0, 1));
+
+/* ---------- GPU programs ---------- */
+const COMMON = `#version 300 es
+precision highp float;
+uniform vec2 uRes; uniform float uT, uNight, uPx; uniform vec3 uLight; uniform sampler2D uWave;
+// slow folds of the cloth: analytic slope
+vec2 folds(vec2 p){
+  float t=uT*.22; vec2 g=vec2(0.);
+  vec2 k=vec2(.0042,.0023); g+=k*cos(dot(p,k)+t)*9.;
+  k=vec2(-.0031,.0051); g+=k*cos(dot(p,k)-t*1.3+1.7)*7.;
+  k=vec2(.0088,-.0047); g+=k*cos(dot(p,k)+t*.8+4.)*2.6;
+  return g;
+}
+vec3 warm(float k){ return pow(vec3(max(k,0.)),vec3(.70,.98,1.22)); }   // shade falls into orange, never into grey
+vec2 waveSlope(vec2 p){
+  vec2 uv=p/uRes, e=1./vec2(textureSize(uWave,0));
+  return vec2(textureLod(uWave,uv+vec2(e.x,0),0.).r-textureLod(uWave,uv-vec2(e.x,0),0.).r,
+              textureLod(uWave,uv+vec2(0,e.y),0.).r-textureLod(uWave,uv-vec2(0,e.y),0.).r);
+}
+vec3 lamp(vec2 p){           // rgb intensity of the light at p
+  float d=length(p-uLight.xy);
+  float k=1.05-.13*smoothstep(200.,1500.,d);
+  float r=max(320.,min(uRes.x,uRes.y)*.62), glow=exp(-d*d/(r*r));
+  return mix(vec3(k),vec3(1.0,.95,.90)*(.93+.20*glow)+vec3(.05,.03,-.03)*glow,uNight);
+}
+`;
+const VS_FULL = `#version 300 es
+void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.-1.,0,1); }`;
+const FS_CLOTH = COMMON + `
+out vec4 o;
+float h1(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float vn(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y); }
+void main(){
+  vec2 p=vec2(gl_FragCoord.x,uRes.y*uPx-gl_FragCoord.y)/uPx;
+  vec2 ws=waveSlope(p), q=p-ws*26.;
+  // linen: warp over weft, with slubs
+  float P=5.; vec2 c=q/P; vec2 id=floor(c), f=fract(c)-.5;
+  float over=mod(id.x+id.y,2.);
+  float warp=sqrt(max(0.,1.-4.*f.x*f.x))*(over>.5?1.:.45), weft=sqrt(max(0.,1.-4.*f.y*f.y))*(over>.5?.45:1.);
+  float top=step(weft,warp), h=max(warp,weft);
+  vec2 n=top>.5?vec2(f.x*1.5,0.):vec2(0.,f.y*1.5);
+  float slub=top>.5?vn(vec2(id.x*7.1,q.y*.035)):vn(vec2(q.x*.035,id.y*5.3+40.));
+  vec3 L=normalize(vec3(uLight.xy-p,uLight.z));
+  vec3 N=normalize(vec3(n*.42-folds(p)*3.2-ws*3.4,1.));
+  float dif=max(dot(N,L),0.), flatd=L.z;
+  vec3 base=mix(vec3(.985,.850,.200),mix(vec3(.965,.285,.500),vec3(1.0,.585,.175),smoothstep(-.05,1.05,q.y/uRes.y+.10*sin(q.x*.004+1.)+.05*sin(q.x*.011))),uNight);
+  float k=(.94+.12*slub)*mix(.88,1.03,h)*(.72+.42*(dif/max(flatd,.35))*.78);
+  vec3 col=base*warm(k)*lamp(p);
+  col+=(h1(p*uPx)-.5)*.012;
+  o=vec4(col,1.);
+}`;
+const VS_STITCH = COMMON + `
+layout(location=0) in vec2 aQ; layout(location=1) in vec4 aP; layout(location=2) in vec4 aC; layout(location=3) in vec2 aT;
+out vec2 vL; flat out float vLen, vW, vSeed, vG; flat out vec3 vC; flat out vec2 vD; out vec2 vPos; out vec2 vTilt; out vec3 vLamp;
+void main(){
+  float g=clamp((uT-aT.x)/.42,0.,1.); g=1.-pow(1.-g,3.); vG=g;
+  vec2 d=aP.zw-aP.xy; float L=length(d); d/=max(L,1e-4); vec2 n=vec2(-d.y,d.x);
+  float w=aC.a, pad=w*.95+.6, len=L*g;
+  vec2 l=vec2(mix(-pad,len+pad,aQ.x),aQ.y*(w*.5+pad));
+  vec2 pos=aP.xy+d*l.x+n*l.y;
+  pos+=waveSlope(aP.xy)*26.;
+  vL=l; vLen=len; vW=w; vSeed=aT.y; vC=aC.rgb; vD=d; vPos=pos; vTilt=folds(pos)*2.4+waveSlope(pos)*3.; vLamp=lamp(pos);
+  gl_Position=g<=0.?vec4(2,2,2,1):vec4(pos/uRes*vec2(2,-2)+vec2(-1,1),0,1);
+}`;
+const VS_HOOP = COMMON + `
+layout(location=0) in vec2 aQ; layout(location=1) in vec4 aP; layout(location=2) in vec4 aC; layout(location=3) in float aM;
+layout(location=4) in vec4 bP; layout(location=5) in vec4 bC; layout(location=6) in float bM; layout(location=7) in vec2 aT;
+uniform vec3 uHoop; uniform float uMorph, uCalm; uniform float uPluck[6];
+out vec2 vL; flat out float vLen, vW, vSeed, vG; flat out vec3 vC; flat out vec2 vD; out vec2 vPos; out vec2 vTilt; out vec3 vLamp;
+void act(inout vec4 p, inout float w, float m){
+  float k=floor(m+1e-4), f=m-k, t=uT*(1.-uCalm);
+  if(k==1.){ float s=sin(t*1.1+p.x*2.)*.045*f*f; p.xz+=s; }
+  else if(k==2.){ float u=fract(t*.085+f); vec2 o=vec2(sin(t*1.7+f*40.)*.022,.62-u*1.45); p+=o.xyxy; w*=smoothstep(.87,.80,length(p.xy))*smoothstep(0.,.08,u); }
+  else if(k==3.){ float a=f*6.35+t*1.5, r=p.x; vec2 c=vec2(0.,.42), e=vec2(.633,.173)*r; p=vec4(c+e*vec2(cos(a),sin(a)),c+e*vec2(cos(a+.1),sin(a+.1))); w*=max(step(.42,abs(p.x)),step(.1,sin(a))); }
+  else if(k>=4.&&k<10.){ float a=uPluck[int(k)-4]; vec2 q=normalize(vec2(.783,.622)); p.xy+=q*sin(f*3.14159)*sin(t*(34.+k*3.))*a; p.zw+=q*sin(min(1.,f+.05)*3.14159)*sin(t*(34.+k*3.))*a; }
+  else if(k==10.){ p.yw+=sin(t*1.3+p.xz*1.6)*.032*f; }
+}
+void main(){
+  vec4 A=aP, B=bP; float wa=aC.a, wb=bC.a; act(A,wa,aM); act(B,wb,bM);
+  vec2 mb=(B.xy+B.zw)*.5, ma=(A.xy+A.zw)*.5;
+  float m=clamp((uMorph-length(mb)*.75-aT.y*.45)/1.35,0.,1.); m=m*m*(3.-2.*m);
+  float up=sin(m*3.14159);
+  vec2 da=A.zw-A.xy, db=B.zw-B.xy; float la=length(da), lb=length(db);
+  float ta=atan(da.y,da.x+1e-6), tb=atan(db.y,db.x+1e-6), tw=mod(tb-ta+1.5708,3.14159)-1.5708;
+  float th=ta+tw*m+up*(aT.y-.5)*2.2, l=mix(la,lb,m)*(1.-.35*up);
+  vec2 c=mix(ma,mb,m); float sw=up*(.35+aT.y*.8), cs=cos(sw), sn=sin(sw); c=mat2(cs,sn,-sn,cs)*c*(1.+up*.16*aT.y);
+  float g=clamp((uT-aT.x)/.42,0.,1.); g=1.-pow(1.-g,3.);
+  float w=mix(wa,wb,m); vec2 d=vec2(cos(th),sin(th)), n=vec2(-d.y,d.x);
+  float W=max(1.1*step(.002,w),w*uHoop.z)*(1.+up*.35), L=l*uHoop.z;
+  vec2 o=uHoop.xy+(c-d*l*.5)*uHoop.z;
+  float pad=W*.95+.6+up*W*2., len=L*g;
+  vec2 q=vec2(mix(-pad,len+pad,aQ.x),aQ.y*(W*.5+pad)), pos=o+d*q.x+n*q.y+waveSlope(o)*26.;
+  vG=g-up*1.3; vL=q; vLen=len; vW=W; vSeed=aT.y; vC=mix(aC.rgb,bC.rgb,m); vD=d; vPos=pos; vTilt=folds(pos)*2.4+waveSlope(pos)*3.; vLamp=lamp(pos);
+  gl_Position=(g<=0.||w<.002)?vec4(2,2,2,1):vec4(pos/uRes*vec2(2,-2)+vec2(-1,1),0,1);
+}`;
+const FS_STITCH = COMMON + `
+in vec2 vL; flat in float vLen, vW, vSeed, vG; flat in vec3 vC; flat in vec2 vD; in vec2 vPos; in vec2 vTilt; in vec3 vLamp; out vec4 o;
+void main(){
+  float hw=vW*.5, x=clamp(vL.x,hw*.7,max(hw*.7,vLen-hw*.7));
+  float dist=length(vec2(vL.x-x,vL.y))-hw, aa=.75/uPx;
+  float cov=clamp(.5-dist/(2.*aa),0.,1.);
+  vec3 Lv=normalize(vec3(uLight.xy-vPos,uLight.z));
+  vec2 n2=vec2(-vD.y,vD.x);
+  // contact shadow, thrown away from the lamp; new threads float a little higher
+  vec2 sh=-vec2(dot(Lv.xy,vD),dot(Lv.xy,n2))*vW*(.55+(1.-vG)*2.);
+  vec2 s=vL-sh; float sd=length(vec2(s.x-clamp(s.x,0.,vLen),s.y))-hw;
+  float soft=vW*.42+.35, shadow=.23*exp(-pow(max(sd,0.)/soft,2.));
+  float u=clamp(vL.x/max(vLen,.01),0.,1.), a=clamp(vL.y/hw,-1.,1.);
+  float bend=min(1.,3.2*vW/max(vLen,1.));
+  vec3 T=normalize(vec3(vD,cos(u*3.14159)*bend));
+  float detail=smoothstep(1.6,4.5,vW*uPx);
+  float tw=sin((vL.x/vW*1.15+a*.55+vSeed)*6.28318);
+  float na=clamp(a+tw*.16*detail,-1.,1.);
+  vec2 tilt=vTilt;
+  vec3 N=normalize(vec3(n2*na-tilt,sqrt(max(.05,1.-na*na))+.25)); N=normalize(N-T*dot(N,T)*.8);
+  vec3 H=normalize(Lv+vec3(0,0,1));
+  float dif=max(dot(N,Lv),0.), th=dot(T,H), silk=pow(max(0.,1.-th*th),mix(22.,34.,uNight));
+  float sp=silk*pow(max(dot(N,H),0.),5.);
+  float fibre=.93+.07*sin((vSeed*9.+vL.x*.35))+tw*.085*detail;
+  float hole=mix(.76,1.,smoothstep(0.,.9,min(vL.x,vLen-vL.x)/vW+.25));
+  float kind=floor(vSeed/10.); vec3 tc=vC;
+  if(kind==1.) tc=mix(vC,vec3(1.10,1.05,.90)*(.94+.10*fract(vSeed*7.)),uNight);          // wordmark turns to cream
+  if(kind==2.) tc=mix(vC,vec3(1.,.80,.20)*(.92+.10*fract(vSeed*7.)),uNight);           // border turns to gold
+  if(kind==3.) tc=mix(vC,vec3(.80,.10,.38),uNight);
+  vec3 c=tc*warm((.76+.52*dif)*fibre*hole*(.88+.12*sqrt(max(0.,1.-a*a))));
+  c+=mix(tc,vec3(1.,.97,.88),.45)*sp*.36;
+  c*=vLamp;
+  float al=cov+(1.-cov)*shadow;
+  o=vec4(c*cov+vec3(.46,.13,.03)*(1.-cov)*shadow,al);
+}`;
+const FS_WAVE = `#version 300 es
+precision highp float; uniform sampler2D uPrev; uniform vec4 uHit; uniform vec2 uAsp; out vec4 o;
+void main(){ ivec2 p=ivec2(gl_FragCoord.xy), s=textureSize(uPrev,0)-1;
+  vec4 c=texelFetch(uPrev,p,0);
+  float n=texelFetch(uPrev,clamp(p+ivec2(1,0),ivec2(0),s),0).r+texelFetch(uPrev,clamp(p-ivec2(1,0),ivec2(0),s),0).r
+         +texelFetch(uPrev,clamp(p+ivec2(0,1),ivec2(0),s),0).r+texelFetch(uPrev,clamp(p-ivec2(0,1),ivec2(0),s),0).r;
+  float v=(c.g+(n*.25-c.r)*.85)*.972, h=(c.r+v)*.994;
+  vec2 d=(gl_FragCoord.xy/vec2(s+1)-uHit.xy)*uAsp; h+=uHit.z*exp(-dot(d,d)/(uHit.w*uHit.w));
+  o=vec4(clamp(h,-1.5,1.5),v,0,1); }`;
+function prog(vs, fs) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o);
+    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o));
+    gl.attachShader(p, o);
+  }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) { const n = gl.getActiveUniform(p, i).name; u[n] = gl.getUniformLocation(p, n); }
+  return { p, u };
+}
+let pCloth, pStitch, pWave, pHoop;
+try { pCloth = prog(VS_FULL, FS_CLOTH); pStitch = prog(VS_STITCH, FS_STITCH); pWave = prog(VS_FULL, FS_WAVE); pHoop = prog(VS_HOOP, FS_STITCH); }
+catch (e) { console.error(e); root.classList.add('flat'); return; }
+
+/* ---------- thread buffers: x0 y0 x1 y1 | r g b width | birth seed ---------- */
+const F = 10, quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, -1, 1, -1, 0, 1, 1, 1]), gl.STATIC_DRAW);
+class Threads {
+  constructor(cap) {
+    this.d = new Float32Array(cap * F); this.cap = cap; this.n = 0; this.up = 0;
+    this.vao = gl.createVertexArray(); this.b = gl.createBuffer();
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.b); gl.bufferData(gl.ARRAY_BUFFER, this.d.byteLength, gl.DYNAMIC_DRAW);
+    [[1, 4, 0], [2, 4, 16], [3, 2, 32]].forEach(([l, s, o]) => { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, gl.FLOAT, false, F * 4, o); gl.vertexAttribDivisor(l, 1); });
+    gl.bindVertexArray(null);
+  }
+  add(x0, y0, x1, y1, c, w, birth, kind = 0) {
+    if (this.n >= this.cap) return;
+    this.d.set([x0, y0, x1, y1, c[0], c[1], c[2], w, birth, random() + kind * 10], this.n++ * F);
+  }
+  draw() {
+    if (this.up !== this.n) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.b);
+      if (this.n > this.up) gl.bufferSubData(gl.ARRAY_BUFFER, this.up * F * 4, this.d, this.up * F, (this.n - this.up) * F);
+      this.up = this.n;
+    }
+    if (this.n) { gl.bindVertexArray(this.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.n); }
+  }
+}
+const art = new Threads(7000), garden = new Threads(LITE ? 30000 : 60000);
+
+/* ---------- reading the painting ---------- */
+await document.fonts.load('400 100px Shrikhand', 'craft therapy');
+/* the pictures are computed in a worker, so the page never stops moving */
+let hand = null; const jobs = new Map();
+try {
+  const url = URL.createObjectURL(new Blob([`'use strict'; const LITE = ${LITE};` + source.split('/*KIT' + '*/')[1].split('/*END' + '*/')[0] + `
+    onmessage = e => { try { const r = stitches(e.data.i, e.data.tulip); postMessage({ i: e.data.i, ...r }, r.births ? [r.d.buffer, r.births.buffer] : [r.d.buffer]); } catch (x) { postMessage({ i: e.data.i, fail: String(x) }); } };`], { type: 'text/javascript' }));
+  if (typeof OffscreenCanvas === 'function') hand = new Worker(url);
+  if (hand) { hand.onmessage = e => { const j = jobs.get(e.data.i); jobs.delete(e.data.i); j?.(e.data.fail ? null : e.data); }; hand.onerror = () => { hand = null; for (const j of jobs.values()) j(null); jobs.clear(); }; }
+} catch (e) { hand = null; }
+async function embroider(i) {
+  const tulip = i ? null : pixels(g => g.drawImage($('tulip'), 0, 0, S, S));
+  const r = (hand && await new Promise(ok => { jobs.set(i, ok); hand.postMessage({ i, tulip }); })) || stitches(i, tulip);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, r.d, gl.STATIC_DRAW);
+  SCENES[i].n = r.n; SCENES[i].b = b; return r.births;
+}
+const hoopS = [], wordS = [];
+
 const hoop = { vao: gl.createVertexArray(), misc: gl.createBuffer(), cur: 0, to: 0, at: -99, x: 0, y: 0, r: 1, auto: 0, pluck: new Float32Array(6), busy: () => T - hoop.at < 2 };
-{ const f = await embroider(SCENES[0], true); if (calm) f.fill(-9); for (let i = 0; i < HN; i++) if (calm) f[i * 2 + 1] = random(); gl.bindBuffer(gl.ARRAY_BUFFER, hoop.misc); gl.bufferData(gl.ARRAY_BUFFER, f, gl.STATIC_DRAW); }
 function wire(a, b) {
   gl.bindVertexArray(hoop.vao); gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   const set = (l, s, st, o) => { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, gl.FLOAT, false, st, o); gl.vertexAttribDivisor(l, 1); };
   [a, b].forEach((sc, k) => { gl.bindBuffer(gl.ARRAY_BUFFER, sc.b); set(1 + k * 3, 4, G * 4, 0); set(2 + k * 3, 4, G * 4, 16); set(3 + k * 3, 1, G * 4, 32); });
   gl.bindBuffer(gl.ARRAY_BUFFER, hoop.misc); set(7, 2, 8, 0); gl.bindVertexArray(null);
 }
-wire(SCENES[0], SCENES[0]);
-let loading = null;
-const loadScene = sc => sc.b ? Promise.resolve() : sc.p ??= (loading = (loading || Promise.resolve()).then(() => embroider(sc, false)));
+let loading = $('tulip').decode().then(() => embroider(0)).then(f => {
+  const late = max(0, T - START - .35);                        // the tulip starts when it is ready, in its own rhythm
+  if (calm) for (let i = 0; i < HN; i++) f[i * 2] = -9; else if (late) for (let i = 0; i < HN; i++) if (f[i * 2] > 0) f[i * 2] += late;
+  gl.bindBuffer(gl.ARRAY_BUFFER, hoop.misc); gl.bufferData(gl.ARRAY_BUFFER, f, gl.STATIC_DRAW); wire(SCENES[0], SCENES[0]);
+});
+const loadScene = sc => sc.b ? Promise.resolve() : sc.p ??= (loading = loading.then(() => embroider(SCENES.indexOf(sc))));
 let turning = false, pending = null;
 async function nextPicture(i = (hoop.to + 1) % SCENES.length) {
-  if (turning || hoop.busy() || T < START + READY && !calm) { pending = i; return; } pending = null; turning = true;
+  if (!SCENES[0].b || turning || hoop.busy() || T < START + READY && !calm) { pending = i; return; } pending = null; turning = true;
   try { await loadScene(SCENES[i]); } finally { turning = false; }
   hoop.cur = hoop.to; hoop.to = i; hoop.at = calm ? -99 : T; wire(SCENES[hoop.cur], SCENES[i]); hoop.pluck.fill(0);
   $('hoop').setAttribute('aria-label', SCENES[i].name); poke(hoop.x, hoop.y, .4, .12);
@@ -484,25 +515,25 @@ async function nextPicture(i = (hoop.to + 1) % SCENES.length) {
   loadScene(SCENES[(i + 1) % SCENES.length]);
 }
 (() => {
-  const pink = hex('#D3176B'), n = 620;                 // satin border
-  for (let i = 0; i < n; i++) { const a = i / n * TAU - PI / 2, b = a + .03, c = shade(pink, rnd(-.07, .06)); hoopS.push([cos(a) * .868, sin(a) * .868, cos(b) * .992, sin(b) * .992, c, .0132, 6 + i / n * 1.7, 2]); }
+  const pink = hex('#D3176B'), n = LITE ? 400 : 620;                 // satin border
+  for (let i = 0; i < n; i++) { const a = i / n * TAU - PI / 2, b = a + .03, c = shade(pink, rnd(-.07, .06)); hoopS.push([cos(a) * .868, sin(a) * .868, cos(b) * .992, sin(b) * .992, c, LITE ? .0195 : .0132, 6 + i / n * 1.7, 2]); }
   for (let i = 0; i < 56; i++) for (let k = 0; k < 2; k++) { const r = .926 + k * .009, a = i / 56 * TAU - PI / 2, b = a + .066; hoopS.push([cos(a) * r, sin(a) * r, cos(b) * r, sin(b) * r, [1, .985, .95], .013, 7.2 + i / 56 * 1.2, 3]); }
 })();
 let wordAspect = 1.62;
 (() => {
-  const c = document.createElement('canvas'), W = c.width = 2000, H = c.height = 1000, g = c.getContext('2d', { willReadFrequently: true }), fs = 400;
+  const c = document.createElement('canvas'), W = c.width = LITE ? 280 : 560, H = c.height = LITE ? 260 : 520, z = LITE ? .5 : 1, g = c.getContext('2d', { willReadFrequently: true }), fs = 400;
   g.font = `400 ${fs}px Shrikhand`; const red = hex('#BE1F17'), all = []; let order = 0;
   [['craft', 330], ['therapy', 700]].forEach(([word, by]) => {
     [...word].forEach((ch, i) => {
       const x0 = 50 + g.measureText(word.slice(0, i + 1)).width - g.measureText(ch).width;
-      g.clearRect(0, 0, W, H); g.fillText(ch, x0, by);
-      const m = g.getImageData(0, 0, W, H).data, on = (x, y) => x >= 0 && y >= 0 && x < W && y < H && m[((y | 0) * W + (x | 0)) * 4 + 3] > 127;
+      const ox = x0 - 90, oy = by - 390; g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, W, H); g.setTransform(z, 0, 0, z, 0, 0); g.fillText(ch, 90, 390);
+      const m = g.getImageData(0, 0, W, H).data, on = (x, y) => { x = (x - ox) * z; y = (y - oy) * z; return x >= 0 && y >= 0 && x < W && y < H && m[((y | 0) * W + (x | 0)) * 4 + 3] > 127; };
       const an = -.16 + [.0, -.2, .17, -.1, .22][order % 5], dx = cos(an), dy = sin(an), wid = g.measureText(ch).width, st = [];
       const cx = x0 + wid / 2, cy = by - fs * .28, span = fs * .95;                     // each letter gets its own satin angle, so each catches the light differently
       let row = 0;
-      for (let v = -span; v < span; v += 4.7, row++) {
+      for (let v = -span; v < span; v += 4.7 * K * K, row++) {
         let from = null;
-        for (let u = -span; u <= span; u += 1) {
+        for (let u = -span; u <= span; u += LITE ? 2 : 1) {
           const X = cx + dx * u - dy * v, Y = cy + dy * u + dx * v, h = on(X, Y);
           if (h && from === null) from = u;
           if ((!h || u >= span) && from !== null) {
@@ -512,7 +543,7 @@ let wordAspect = 1.62;
           }
         }
       }
-      st.forEach((s, j) => all.push([...s, shade(red, rnd(-.07, .05)), 6.6, .35 + order * .24 + j / st.length * .75])); order++;
+      st.forEach((s, j) => all.push([...s, shade(red, rnd(-.07, .05)), 6.6 * K * K, .35 + order * .24 + j / st.length * .75])); order++;
     });
   });
   let a = 1e9, b = 1e9, X = -1e9, Y = -1e9; for (const s of all) { a = min(a, s[0], s[2]); X = max(X, s[0], s[2]); b = min(b, s[1], s[3]); Y = max(Y, s[1], s[3]); }
@@ -622,17 +653,6 @@ function plan(best = 46) {                                     // looks for a fr
 let gifts = true;
 const planted = [], queue = [];
 /* little motifs, drawn as shapes and filled with satin stitch: [path, colour, stitch angle, stroke width] */
-const dot = (x, y, r) => `M${x - r} ${y}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0Z`;
-const wine = '#5A1420', cream = '#FFFDF2', skin = '#BF6C42', teal = '#1FA39A', gold = '#F2A51E', clay = '#D0703C';
-const MOTIFS = {
-  yoga: [['M10 95H90', teal, 1.5, 6], [dot(50, 7, 6), wine, .4], ['M37 22a13 13 0 0 1 26 0V31H37Z', wine, .2], ['M50 28V40', skin, 0, 8], [dot(50, 23, 9.5), skin, 0], ['M39 21C41 9 59 9 61 21C55 15 45 15 39 21Z', wine, 1.2], ['M39 43L24 62L16 77', skin, .6, 6.5], ['M61 43L76 62L84 77', skin, 2.5, 6.5], ['M37 38C44 42 56 42 63 38L60 76H40Z', '#EF6C1A', .15], ['M56 79L86 83L52 90', '#B80F58', 1.4, 9], ['M44 79L14 83L48 90', '#E0287C', 1.7, 9], [dot(55, 90, 4.4), skin, .5], [dot(16, 78, 4.2), skin, 0], [dot(84, 78, 4.2), skin, 0]],
-  fish: [['M69 49L93 31C87 46 87 56 93 71Z', '#D3176B', .1], ['M42 36C50 14 66 20 68 42Z', teal, 1.2], ['M44 68C50 84 60 82 62 64Z', teal, 1.9], ['M16 52C27 28 58 26 75 49C59 75 30 76 16 52Z', '#EF6C1A', 1.35], ['M37 35C33 46 33 57 37 69L46 70C42 57 42 46 46 33Z', cream, .1], ['M57 36C54 46 54 56 57 66L63 62C61 55 61 46 63 40Z', cream, .1], [dot(27, 48, 3.6), wine, 0], [dot(12, 33, 4), '#2F55B5', .6], [dot(20, 18, 5), teal, .6], [dot(10, 6, 3.2), '#2F55B5', .6]],
-  guitar: [['M66 34L89 11', '#8E4A20', .8, 6.5], ['M84 9L95 1L99 9L91 17Z', gold, .4], ['M27 92C12 90 4 78 11 68C16 62 21 64 24 58C26 50 25 44 32 42C38 41 39 48 42 50L52 41C50 38 44 36 47 30C52 25 60 31 62 38L63 42C69 46 74 52 69 57C63 60 60 55 57 60C53 66 54 72 47 77C42 81 41 89 27 92Z', '#C4231B', 2.2], ['M42 50L68 32', '#8E4A20', .8, 6.5], ['M36 55L46 65', cream, 2.3, 4.5], ['M28 64L37 74', cream, 2.3, 4.5], ['M19 73L27 81', gold, 2.3, 4]],
-  unicorn: [['M54 24C78 26 88 44 79 62C75 48 66 40 56 38Z', '#D3176B', .5], ['M64 42C84 50 90 68 80 82C78 68 72 60 64 58Z', '#EF6C1A', .7], ['M68 62C86 70 90 86 82 97L69 97Z', teal, .9], ['M30 97C32 79 34 71 28 67C19 69 11 65 10 57C12 49 24 42 32 32C39 23 53 22 61 33C71 46 70 72 73 97Z', cream, .35], ['M46 27L53 9L59 30Z', '#F3A0BE', .3], ['M34 29L22 0L44 23Z', gold, .15], ['M46 21C40 30 38 37 28 40C33 29 38 23 46 21Z', '#D3176B', .9], [dot(29, 59, 4.6), '#F3A0BE', 0], ['M25 48q5 4.5 10 0', wine, 1.5, 2.6], [dot(15, 58, 1.7), wine, 0]],
-  bear: [[dot(25, 24, 13), '#D3176B', .4], [dot(75, 24, 13), gold, 2.7], [dot(25, 25, 6), '#F3A0BE', 0], [dot(75, 25, 6), cream, 0], ['M50 17A35 35 0 0 0 50 87Z', '#EF6C1A', .35], ['M50 17A35 35 0 0 1 50 87Z', teal, 2.8], ['M50 19V86', cream, .1, 2.6], [dot(50, 64, 14), cream, 0], ['M43 57H57L50 66Z', wine, 0], ['M50 65V70M43 71q7 6 14 0', wine, 1.2, 2.4], [dot(35, 47, 4), wine, 0], [dot(65, 47, 4), wine, 0], [dot(27, 61, 4.5), '#F3A0BE', 0], [dot(73, 61, 4.5), '#F3A0BE', 0]],
-  pot: [['M8 86a42 9 0 1 0 84 0a42 9 0 1 0 -84 0Z', '#2F55B5', 0], ['M33 84C14 66 22 46 38 40L35 28H65L62 40C78 46 86 66 67 84Z', clay, .06], ['M33 27H67', '#A94F25', 1.4, 6], ['M23 57l9 8l9-8l9 8l9-8l9 8l8-7', cream, 1.5, 4], ['M27 73H73', gold, 1.4, 4], ['M50 26C49 17 50 12 50 6', '#3B8F3C', .2, 3.4], ['M50 16C40 16 36 9 35 3C44 3 50 8 50 16Z', '#3B8F3C', .8], ['M50 12C60 12 64 6 65 0C56 0 50 5 50 12Z', '#58A942', 2.3]],
-  bag: [['M22 44C24 -4 76 -4 78 44', '#B80F58', .5, 5.5], ['M14 40H86L90 92H10Z', '#E0287C', .12], ['M13 57H87', cream, 1.5, 4.5], ['M76 57V66', gold, 0, 4], ['M28 82C18 76 24 64 34 68C42 72 38 82 32 78', '#FFC2DA', .8, 3.6], ['M56 84C46 78 52 66 62 70C70 74 66 84 60 80', cream, .8, 3.6], [dot(44, 74, 2.8), gold, 0], [dot(75, 80, 3.2), '#EF6C1A', 0], [dot(30, 49, 2.6), cream, 0], [dot(52, 48, 2.6), gold, 0], [dot(70, 49, 2.6), cream, 0]]
-};
 const mc = document.createElement('canvas'), mg = mc.getContext('2d', { willReadFrequently: true }); mc.width = mc.height = 330;
 function motif(name, x, y, size, t) {
   const k = 3 / (size / 100), at0 = u => (u / 3 - 5 - 50) * size / 100;     // 3 raster px per unit, 5 units margin
@@ -644,7 +664,7 @@ function motif(name, x, y, size, t) {
       for (let u = -235; u <= 235; u++) { const X = 165 + dx * u - dy * v, Y = 165 + dy * u + dx * v, h = X >= 0 && Y >= 0 && X < 330 && Y < 330 && m[((Y | 0) * 330 + (X | 0)) * 4 + 3] > 120;
         if (h && f === null) f = u; if ((!h || u === 235) && f !== null) { const L = u - f, cut = L > 30 * k ? [0, .34 + (row % 3) * .15, 1] : [0, 1];
           if (L > 2) for (let q = 0; q + 1 < cut.length; q++) { const A = f + L * cut[q] - .8, B = f + L * cut[q + 1] + .8; rows.push([165 + dx * A - dy * v, 165 + dy * A + dx * v, 165 + dx * B - dy * v, 165 + dy * B + dx * v]); } f = null; } } }
-    rows.forEach((s, j) => garden.add(x + at0(s[0]), y + at0(s[1]), x + at0(s[2]), y + at0(s[3]), shade(col, rnd(-.08, .07)), tw, t + i * .2 + j / rows.length * .45));
+    calmUntil = T + 3; rows.forEach((s, j) => garden.add(x + at0(s[0]), y + at0(s[1]), x + at0(s[2]), y + at0(s[3]), shade(col, rnd(-.08, .07)), tw, t + i * .2 + j / rows.length * .45));
   });
   poke(x, y, .2, .07); chime(x, 2);
 }
@@ -717,12 +737,13 @@ $('save').onclick = () => { render(); cv.toBlob(b => { const a = document.create
 /* ---------- needle and loose thread (verlet rope) ---------- */
 const rope = Array.from({ length: 26 }, () => ({ x: -60, y: 200, px: -60, py: 200 })), tip = { x: -60, y: 200, a: -.8, on: 0 };
 function drawNeedle() {
-  n2.clearRect(0, 0, W, H); if (calm) return;
+  if (calm) { nc.style.display = 'none'; return; }
+  if (nc.style.display !== 'none') n2.clearRect(0, 0, W, H);
   let tx, ty, show = 0;
   if (T < START + 2.2 && !ptr.seen) { let b = null; for (let i = art.n - wordS.length; i < art.n; i++) if (art.d[i * F + 8] <= T) b = i; else if (b !== null && art.d[i * F + 8] > T + .8) break; if (b !== null) { tx = art.d[b * F + 2]; ty = art.d[b * F + 3]; show = 1; } }
   else if (ptr.seen && ptr.fine && !ptr.over) { tx = ptr.x; ty = ptr.y; show = 1; }
   else if (vine) { tx = ptr.x; ty = ptr.y; show = 1; }
-  tip.on += (show - tip.on) * .14; if (tip.on < .02) return;
+  tip.on += (show - tip.on) * .14; if (tip.on < .02) { nc.style.display = 'none'; return; } nc.style.display = '';
   if (show) { const k = ptr.seen ? 1 : .3, ox = tip.x, oy = tip.y; tip.x += (tx - tip.x) * k; tip.y += (ty - tip.y) * k; const vx = tip.x - ox, vy = tip.y - oy, v = hypot(vx, vy); if (v > 1.5) { let d = atan2(vy, vx) - tip.a; d = atan2(sin(d), cos(d)); tip.a += d * min(.3, v * .02); } }
   const NL = 46, ex = tip.x - cos(tip.a) * NL, ey = tip.y - sin(tip.a) * NL;
   for (let i = 1; i < rope.length; i++) { const p = rope[i], vx = (p.x - p.px) * .93, vy = (p.y - p.py) * .93; p.px = p.x; p.py = p.y; p.x += vx; p.y += vy + .16; }
@@ -748,18 +769,20 @@ function common(p) {
 function render() {
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, wave[0].t); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, cv.width, cv.height);
   gl.disable(gl.BLEND); gl.bindVertexArray(null); common(pCloth); gl.drawArrays(gl.TRIANGLES, 0, 3);
-  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); common(pHoop);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); if (SCENES[0].b) { common(pHoop);
   gl.uniform3f(pHoop.u.uHoop, hoop.x, hoop.y, hoop.r); gl.uniform1f(pHoop.u.uMorph, min(9, (T - hoop.at) * 1.35)); gl.uniform1f(pHoop.u.uCalm, calm ? 1 : 0); gl.uniform1fv(pHoop.u['uPluck[0]'], hoop.pluck);
-  gl.bindVertexArray(hoop.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, max(SCENES[hoop.to].n, hoop.busy() ? SCENES[hoop.cur].n : 0));
+  gl.bindVertexArray(hoop.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, max(SCENES[hoop.to].n, hoop.busy() ? SCENES[hoop.cur].n : 0)); }
   common(pStitch); art.draw(); garden.draw(); gl.bindVertexArray(null);
 }
 function ripple() {
   if (!waveOn || calm) return; gl.disable(gl.BLEND); gl.bindVertexArray(null); gl.useProgram(pWave.p); gl.viewport(0, 0, wave[0].w, wave[0].h); gl.uniform1i(pWave.u.uPrev, 0); gl.uniform2f(pWave.u.uAsp, 1, H / W); gl.activeTexture(gl.TEXTURE0);
   for (let i = 0; i < 2; i++) { const h = hits.shift() || [0, 0, 0, 1]; gl.uniform4f(pWave.u.uHit, h[0], h[1], h[2], h[3]); gl.bindFramebuffer(gl.FRAMEBUFFER, wave[1].f); gl.bindTexture(gl.TEXTURE_2D, wave[0].t); gl.drawArrays(gl.TRIANGLES, 0, 3); wave.reverse(); }
 }
-let prev = 0, slow = 0, seen = 0, greeted = false;
+const still = () => !vine && !queue.length && !hoop.busy() && !unpicking && greeted && T - ptr.t > .8 && T > calmUntil;
+let calmUntil = 0, skip = false, prev = 0, slow = 0, seen = 0, greeted = false;
 function frame(ms) {
-  const dt = min(.05, (ms - prev) / 1000 || .016); if (prev) { if (ms - prev > 27) slow++; if (++seen === 70) { if (slow > 40 && quality > .55) { quality *= .8; sizeCanvas(); } seen = slow = 0; } } prev = ms;
+  if (LITE && still()) { skip = !skip; if (skip) { requestAnimationFrame(frame); return; } } else skip = false;
+  const dt = min(.05, (ms - prev) / 1000 || .016); if (prev) { if (!(LITE && still())) { if (ms - prev > 36) slow++; seen++; } if (seen === 45) { if (slow > 18 && quality > .55) { quality *= .8; sizeCanvas(); } seen = slow = 0; } } prev = ms;
   T += dt;
   night += (nightTo - night) * min(1, dt * 3);
   let lx, ly;
@@ -767,7 +790,7 @@ function frame(ms) {
   if (!calm) { light.x += (lx - light.x) * min(1, dt * 5); light.y += (ly - light.y) * min(1, dt * 5); }
   for (let i = queue.length; i--;) { const q = queue[i]; if (T < q.at) continue; q.v ??= new Vine(...q.p[0], q.c); for (let k = 0; k < 2 && q.i < q.p.length; k++) q.v.to(...q.p[q.i++]); if (q.i >= q.p.length) { q.v.end(); queue.splice(i, 1); } }
   if (unpicking) { garden.n = max(0, garden.n - Math.ceil(garden.n * .035 + 6)); garden.up = min(garden.up, garden.n); if (!garden.n) unpicking = false; }
-  if (!greeted && (calm || T > START + READY)) { greeted = true; if (!garden.n) { let i = 0; const big = W > 820 && H > 520; while (i < (big ? 6 : 4) && stitchMotif(i * .55)) i++; const n = big ? 3 : 1; for (let j = 0; j < n; j++) surprise(1 + i * .5 + j * .7); gifts = false; } $('hint').classList.add('on'); setTimeout(() => $('hint').classList.remove('on'), 9000); }
+  if (!greeted && (calm || T > START + READY)) { greeted = true; if (!garden.n) { let i = 0; const big = W > 820 && H > 520; const next = () => { if (unpicking) gifts = false; else if (i < (big ? 6 : 4) && stitchMotif(.05)) { i++; setTimeout(next, calm ? 20 : 320); } else { const n = big ? 3 : 1; for (let j = 0; j < n; j++) surprise(.1 + j * .7); gifts = false; } }; next(); } $('hint').classList.add('on'); setTimeout(() => $('hint').classList.remove('on'), 9000); }
   for (let i = 0; i < 6; i++) hoop.pluck[i] *= pow(.12, dt);
   if (!calm && hoop.to === 3 && !hoop.busy() && random() < dt * .5 && T - ptr.t > 3) hoop.pluck[floor(random() * 6)] = .008;
   if (pending !== null && !turning && !hoop.busy() && (calm || T >= START + READY)) { if (pending === hoop.to) pending = null; else nextPicture(pending); }
